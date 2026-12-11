@@ -84,7 +84,7 @@ if (-not $SkipBuild) {
         & $rsrc -manifest (Join-Path $here 'app.manifest') @icoArgs -o $syso -arch amd64
         if ($LASTEXITCODE -ne 0) { Pop-Location; throw "rsrc failed to embed manifest/icon" }
     } elseif (-not (Test-Path $syso)) {
-        Pop-Location; throw "rsrc_windows_amd64.syso missing AND rsrc.exe not installed — install via: go install github.com/akavel/rsrc@latest"
+        Pop-Location; throw "rsrc_windows_amd64.syso missing AND rsrc.exe not installed - install via: go install github.com/akavel/rsrc@latest"
     }
 
     # ONE program file. The windowsgui subsystem keeps a double-click free of a
@@ -178,7 +178,7 @@ foreach ($g in @('geosite.dat', 'geoip.metadb')) {
 $geoCore = Join-Path $root 'core\mihomo.exe'
 $geoProbe = Join-Path $root 'core\.geo-probe.yaml'
 if ((Test-Path $geoCore) -and (Test-Path (Join-Path $root 'core\geosite.dat'))) {
-    @'
+@'
 mixed-port: 0
 mode: rule
 log-level: silent
