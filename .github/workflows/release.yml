@@ -1,0 +1,210 @@
+name: release
+
+# Build Windows (amd64, GUI) + macOS (amd64, CLI/TUI only) and publish to Releases.
+#
+# Facts checked against hezhanleiok/xehn @ main (tag v1.1.66, 2026-12-10):
+# - No build/release workflow exists; the only workflow is vpnpool.yml.
+#   GitHub Releases stop at v1.0.4; tags go to v1.1.66.
+# - Windows is the supported release path: pack.ps1 builds one windowsgui
+#   exe, embeds the manifest/icon via rsrc (.syso is gitignored, so a fresh
+#   runner MUST install rsrc first), and requires core/mihomo.exe (>=1MB).
+# - macOS has NO native GUI: gui_native_stub.go (!windows) returns
+#   "native GUI is only available on Windows". A darwin/amd64 build is the
+#   CLI/TUI only (register/connect/status/...). The mihomo core already
+#   handles darwin-amd64 in internal/core/download.go (default v1.19.33),
+#   so the macOS zip bundles the same core version for parity.
+# - go.mod targets go 1.26.3; setup-go reads the version from go.mod.
+#
+# Trigger: manual only (workflow_dispatch), so pushing a tag never
+# auto-publishes. Default version 1.1.66 must match an existing tag;
+# gh release create reuses that tag (it does not create a new commit).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without leading v (must match an existing tag, e.g. 1.1.66)"
+        required: true
+        default: "1.1.66"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ inputs.version }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install rsrc (pack.ps1 needs it; the .syso is gitignored)
+        run: go install github.com/akavel/rsrc@latest
+        shell: pwsh
+
+      - name: Fetch mihomo core (same picker as internal/core/download.go)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = 'v1.19.33'
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/$tag" -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'xehn-release-workflow' }
+          $want = @("mihomo-windows-amd64-$tag.zip", "mihomo-windows-amd64-v1-$tag.zip", "mihomo-windows-amd64-compatible-$tag.zip")
+          $asset = $null
+          foreach ($n in $want) { $asset = $rel.assets | Where-Object { $_.name -eq $n } | Select-Object -First 1; if ($asset) { break } }
+          if (-not $asset) { throw "no mihomo windows-amd64 asset in $tag" }
+          New-Item -ItemType Directory -Force -Path core | Out-Null
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\mihomo.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\mihomo.zip" -DestinationPath "$env:RUNNER_TEMP\mihomo" -Force
+          Copy-Item "$env:RUNNER_TEMP\mihomo\mihomo.exe" core\mihomo.exe -Force
+          foreach ($g in @('geosite.dat', 'geoip.metadb')) {
+            $p = "$env:RUNNER_TEMP\mihomo\$g"; if (Test-Path $p) { Copy-Item $p "core\$g" -Force }
+          }
+          if ((Get-Item core\mihomo.exe).Length -lt 1MB) { throw 'mihomo.exe too small' }
+
+      - name: Pack portable ZIP (pack.ps1)
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File .\pack.ps1 -Version '${{ inputs.version }}'
+
+      - name: Verify ZIP contents
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = "dist\XEHN.${{ inputs.version }}.zip"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $a = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
+          try { $entries = @($a.Entries | ForEach-Object { $_.FullName }) } finally { $a.Dispose() }
+          if (-not ($entries -contains 'XEHN/xehn.exe')) { throw 'missing XEHN/xehn.exe' }
+          if (-not ($entries -contains 'XEHN/core/mihomo.exe')) { throw 'missing XEHN/core/mihomo.exe' }
+          $entries -join "`n" | Write-Host
+          (Get-FileHash -Algorithm SHA256 $zip).Hash | Write-Host
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-amd64
+          path: dist/XEHN.${{ inputs.version }}.zip
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    env:
+      GOOS: darwin
+      GOARCH: amd64
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ inputs.version }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build darwin/amd64 binary (CLI/TUI only, no native GUI)
+        run: |
+          set -euo pipefail
+          go build -trimpath -ldflags "-s -w -X main.version=${{ inputs.version }}" -o xehn-darwin-amd64 .
+          file xehn-darwin-amd64
+          file xehn-darwin-amd64 | grep -q 'Mach-O 64-bit executable x86_64' || { echo 'not an x86_64 Mach-O binary'; exit 1; }
+
+      - name: Fetch mihomo core for darwin/amd64
+        run: |
+          set -euo pipefail
+          TAG=v1.19.33
+          URL=$(python3 - "$TAG" <<'PY'
+          import json, sys, urllib.request
+          tag = sys.argv[1]
+          req = urllib.request.Request(f"https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/{tag}", headers={"Accept": "application/vnd.github+json", "User-Agent": "xehn-release-workflow"})
+          rel = json.load(urllib.request.urlopen(req, timeout=30))
+          names = [f"mihomo-darwin-amd64-{tag}.zip", f"mihomo-darwin-amd64-v1-{tag}.zip", f"mihomo-darwin-amd64-compatible-{tag}.zip"]
+          by_name = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
+          for n in names:
+              if n in by_name:
+                  print(by_name[n]); break
+          else:
+              raise SystemExit("no mihomo darwin-amd64 asset")
+          PY
+          )
+          mkdir -p core
+          curl -sSL -o /tmp/mihomo.zip "$URL"
+          python3 -c "import zipfile; zipfile.ZipFile('/tmp/mihomo.zip').extractall('/tmp/mihomo')"
+          cp /tmp/mihomo/mihomo core/mihomo
+          for g in geosite.dat geoip.metadb; do [ -f "/tmp/mihomo/$g" ] && cp "/tmp/mihomo/$g" "core/$g" || true; done
+          chmod +x core/mihomo
+          test "$(stat -f %z core/mihomo)" -gt 1000000
+
+      - name: Assemble macOS package
+        run: |
+          set -euo pipefail
+          ROOT="XEHN-darwin-amd64"
+          rm -rf "$ROOT"
+          mkdir -p "$ROOT/core" "$ROOT/licenses"
+          cp xehn-darwin-amd64 "$ROOT/xehn"
+          chmod +x "$ROOT/xehn"
+          cp core/mihomo "$ROOT/core/mihomo"
+          for g in geosite.dat geoip.metadb; do [ -f "core/$g" ] && cp "core/$g" "$ROOT/core/$g" || true; done
+          cp README-portable.txt "$ROOT/README.txt"
+          cp THIRD_PARTY_NOTICES.md "$ROOT/" 2>/dev/null || true
+          cp third_party/GPL-3.0.txt "$ROOT/licenses/" 2>/dev/null || true
+          # No credentials/runtime state may ship in the package.
+          for f in warpscout-account.json state.json settings.json cache.json config.yaml cache.db xehn.log; do
+            if [ -e "$ROOT/$f" ]; then echo "forbidden file in package: $f"; exit 1; fi
+          done
+          ditto -c -k --sequesterRsrc --keepParent "$ROOT" "XEHN.${{ inputs.version }}-darwin-amd64.zip"
+          unzip -l "XEHN.${{ inputs.version }}-darwin-amd64.zip"
+          shasum -a 256 "XEHN.${{ inputs.version }}-darwin-amd64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-amd64
+          path: XEHN.${{ inputs.version }}-darwin-amd64.zip
+          if-no-files-found: error
+
+  release:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ inputs.version }}
+          sparse-checkout: |
+            release/release-notes-${{ inputs.version }}-*.md
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          WIN="dist/windows-amd64/XEHN.${{ inputs.version }}.zip"
+          MAC="dist/macos-amd64/XEHN.${{ inputs.version }}-darwin-amd64.zip"
+          test -s "$WIN"; test -s "$MAC"
+          {
+            echo "## macOS (x86_64) 注意"
+            echo ""
+            echo "macOS 版只有命令行 / TUI，没有原生图形窗口：\`xehn gui\` / 无参数启动会报 \`native GUI is only available on Windows\`。可用子命令见 \`xehn --help\`（register / connect / status 等）。首次运行会自动下载对应平台的 mihomo 核心；本包已内置 mihomo v1.19.33（darwin-amd64）。"
+            echo ""
+            echo "Windows 版为 pack.ps1 打包的便携 ZIP，内含 mihomo v1.19.33（windows-amd64），解压后双击 xehn.exe 打开图形界面。"
+            echo ""
+            echo "## SHA256"
+            echo ""
+            sha256sum "$WIN" "$MAC" | sed 's|dist/[^/]*/||'
+            echo ""
+            NOTES=$(ls release/release-notes-${{ inputs.version }}-*.md 2>/dev/null | head -n 1 || true)
+            if [ -n "$NOTES" ]; then echo "## 本版说明（仓库内原文）"; echo ""; cat "$NOTES"; fi
+          } > NOTES.md
+          if gh release view "v${{ inputs.version }}" >/dev/null 2>&1; then
+            echo "release v${{ inputs.version }} already exists; refusing to overwrite" >&2; exit 1
+          fi
+          gh release create "v${{ inputs.version }}" "$WIN" "$MAC" \
+            --title "XEHN VPN Client v${{ inputs.version }}" \
+            --notes-file NOTES.md
