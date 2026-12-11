@@ -14,6 +14,15 @@ name: release
 #   handles darwin-amd64 in internal/core/download.go (default v1.19.33),
 #   so the macOS zip bundles the same core version for parity.
 # - go.mod targets go 1.26.3; setup-go reads the version from go.mod.
+# - Fork-only source patches on top of v1.1.66 (all in the fork's main,
+#   Windows behaviour untouched; verified locally with Go 1.26.3,
+#   CGO_ENABLED=0, `go build ./...` for both darwin/amd64 and
+#   windows/amd64): platform_other.go (!windows shims for symbols defined
+#   only in *_windows.go), internal/core/wintun_other.go (remove the
+#   WintunAdapter/Ours() redeclaration), pack.ps1 (here-string opener at
+#   column 0, ASCII dash). `go test` on darwin still does not compile:
+#   _test.go files reference Windows-only helpers; tests are not run here
+#   and were not modified.
 # - mihomo v1.19.33 asset shapes, verified 2026-12-11 by listing the
 #   downloaded assets (run 48800619796 failed on the old assumptions):
 #   Windows .zip contains ONE file named mihomo-windows-amd64.exe, not
@@ -84,7 +93,9 @@ jobs:
 
       - name: Pack portable ZIP (pack.ps1)
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File .\pack.ps1 -Version '${{ inputs.version }}'
+        # pwsh (PowerShell 7), not powershell (5.1): pack.ps1 is UTF-8
+        # without BOM and failed to parse under 5.1 on run 48803837827.
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File .\pack.ps1 -Version '${{ inputs.version }}'
 
       - name: Verify ZIP contents
         shell: pwsh
