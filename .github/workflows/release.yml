@@ -157,7 +157,7 @@ jobs:
           set -euo pipefail
           go build -trimpath -ldflags "-s -w -X main.version=${{ inputs.version }}" -o xehn-darwin-amd64 .
           file xehn-darwin-amd64
-          file xehn-darwin-amd64 | grep -q 'Mach-O 64-bit executable x86_64' || { echo 'not an x86_64 Mach-O binary'; exit 1; }
+          file xehn-darwin-amd64 | grep -q 'Mach-O 64-bit x86_64' || { echo 'not an x86_64 Mach-O binary'; exit 1; }
 
       - name: Fetch mihomo core for darwin/amd64
         run: |
@@ -183,7 +183,7 @@ jobs:
           python3 -c "import gzip, shutil; shutil.copyfileobj(gzip.open('/tmp/mihomo.gz','rb'), open('core/mihomo','wb'))"
           chmod +x core/mihomo
           file core/mihomo
-          file core/mihomo | grep -q 'Mach-O 64-bit executable x86_64' || { echo 'core is not an x86_64 Mach-O binary'; exit 1; }
+          file core/mihomo | grep -q 'Mach-O 64-bit x86_64' || { echo 'core is not an x86_64 Mach-O binary'; exit 1; }
           test "$(stat -c %s core/mihomo)" -gt 1000000
 
       - name: Assemble macOS package
