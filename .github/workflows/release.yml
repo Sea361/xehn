@@ -14,6 +14,16 @@ name: release
 #   handles darwin-amd64 in internal/core/download.go (default v1.19.33),
 #   so the macOS zip bundles the same core version for parity.
 # - go.mod targets go 1.26.3; setup-go reads the version from go.mod.
+# - mihomo v1.19.33 asset shapes, verified 2026-12-11 by listing the
+#   downloaded assets (run 48800619796 failed on the old assumptions):
+#   Windows .zip contains ONE file named mihomo-windows-amd64.exe, not
+#   mihomo.exe — the workflow must rename it. Darwin assets are .gz, not
+#   .zip, holding a single Mach-O binary — gunzip it to "mihomo".
+# - The darwin/amd64 job cross-compiles on ubuntu-latest (GOOS/GOARCH,
+#   CGO off): run 48800619796's macos-latest job waited 15 minutes without
+#   ever getting a runner and was cancelled with no log. No macOS runner
+#   is needed for a CGO-free Go build; the binary is verified as Mach-O
+#   x86_64 with `file` on the ubuntu runner.
 #
 # Trigger: manual only (workflow_dispatch), so pushing a tag never
 # auto-publishes. Default version 1.1.66 must match an existing tag;
@@ -60,9 +70,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path core | Out-Null
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\mihomo.zip"
           Expand-Archive -Path "$env:RUNNER_TEMP\mihomo.zip" -DestinationPath "$env:RUNNER_TEMP\mihomo" -Force
-          Copy-Item "$env:RUNNER_TEMP\mihomo\mihomo.exe" core\mihomo.exe -Force
+          Get-ChildItem "$env:RUNNER_TEMP\mihomo" -Recurse -File | ForEach-Object { Write-Host $_.FullName $_.Length }
+          # Verified shape: the zip holds mihomo-windows-amd64.exe, not
+          # mihomo.exe. Find the exe by extension and rename it.
+          $exe = Get-ChildItem "$env:RUNNER_TEMP\mihomo" -Recurse -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { throw 'no exe found in mihomo zip' }
+          Copy-Item $exe.FullName core\mihomo.exe -Force
           foreach ($g in @('geosite.dat', 'geoip.metadb')) {
-            $p = "$env:RUNNER_TEMP\mihomo\$g"; if (Test-Path $p) { Copy-Item $p "core\$g" -Force }
+            $p = Get-ChildItem "$env:RUNNER_TEMP\mihomo" -Recurse -Filter $g | Select-Object -First 1
+            if ($p) { Copy-Item $p.FullName "core\$g" -Force }
           }
           if ((Get-Item core\mihomo.exe).Length -lt 1MB) { throw 'mihomo.exe too small' }
 
@@ -90,7 +106,9 @@ jobs:
           if-no-files-found: error
 
   macos:
-    runs-on: macos-latest
+    # Cross-compile darwin/amd64 on ubuntu (see header note): no macOS
+    # runner is needed for a CGO-free Go build.
+    runs-on: ubuntu-latest
     env:
       GOOS: darwin
       GOARCH: amd64
@@ -121,7 +139,8 @@ jobs:
           tag = sys.argv[1]
           req = urllib.request.Request(f"https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/{tag}", headers={"Accept": "application/vnd.github+json", "User-Agent": "xehn-release-workflow"})
           rel = json.load(urllib.request.urlopen(req, timeout=30))
-          names = [f"mihomo-darwin-amd64-{tag}.zip", f"mihomo-darwin-amd64-v1-{tag}.zip", f"mihomo-darwin-amd64-compatible-{tag}.zip"]
+          # Verified shape: darwin assets are .gz, not .zip.
+          names = [f"mihomo-darwin-amd64-{tag}.gz", f"mihomo-darwin-amd64-v1-{tag}.gz", f"mihomo-darwin-amd64-compatible-{tag}.gz"]
           by_name = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
           for n in names:
               if n in by_name:
@@ -131,12 +150,12 @@ jobs:
           PY
           )
           mkdir -p core
-          curl -sSL -o /tmp/mihomo.zip "$URL"
-          python3 -c "import zipfile; zipfile.ZipFile('/tmp/mihomo.zip').extractall('/tmp/mihomo')"
-          cp /tmp/mihomo/mihomo core/mihomo
-          for g in geosite.dat geoip.metadb; do [ -f "/tmp/mihomo/$g" ] && cp "/tmp/mihomo/$g" "core/$g" || true; done
+          curl -sSL -o /tmp/mihomo.gz "$URL"
+          python3 -c "import gzip, shutil; shutil.copyfileobj(gzip.open('/tmp/mihomo.gz','rb'), open('core/mihomo','wb'))"
           chmod +x core/mihomo
-          test "$(stat -f %z core/mihomo)" -gt 1000000
+          file core/mihomo
+          file core/mihomo | grep -q 'Mach-O 64-bit executable x86_64' || { echo 'core is not an x86_64 Mach-O binary'; exit 1; }
+          test "$(stat -c %s core/mihomo)" -gt 1000000
 
       - name: Assemble macOS package
         run: |
@@ -155,9 +174,24 @@ jobs:
           for f in warpscout-account.json state.json settings.json cache.json config.yaml cache.db xehn.log; do
             if [ -e "$ROOT/$f" ]; then echo "forbidden file in package: $f"; exit 1; fi
           done
-          ditto -c -k --sequesterRsrc --keepParent "$ROOT" "XEHN.${{ inputs.version }}-darwin-amd64.zip"
-          unzip -l "XEHN.${{ inputs.version }}-darwin-amd64.zip"
-          shasum -a 256 "XEHN.${{ inputs.version }}-darwin-amd64.zip"
+          # Zip with python so the two executables keep 0755 after unzip on macOS.
+          python3 - "$ROOT" "XEHN.${{ inputs.version }}-darwin-amd64.zip" <<'PY'
+          import os, sys, zipfile
+          root, out = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+              for dirpath, _dirs, files in os.walk(root):
+                  for name in sorted(files):
+                      path = os.path.join(dirpath, name)
+                      arc = os.path.relpath(path, ".")
+                      info = zipfile.ZipInfo.from_file(path, arc)
+                      mode = 0o755 if name in ("xehn", "mihomo") else 0o644
+                      info.external_attr = (mode & 0xFFFF) << 16
+                      with open(path, "rb") as fh:
+                          z.writestr(info, fh.read())
+              for i in z.infolist():
+                  print(i.filename, oct(i.external_attr >> 16))
+          PY
+          sha256sum "XEHN.${{ inputs.version }}-darwin-amd64.zip"
 
       - uses: actions/upload-artifact@v4
         with:
