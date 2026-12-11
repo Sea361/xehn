@@ -53,9 +53,20 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
+      # No ref: checkout the commit that carries this workflow (fork main),
+      # NOT the v1.1.66 tag. The tag tree is pristine upstream and lacks the
+      # fork patches in platform_other.go / wintun_other.go, so checking
+      # it out made run 48806307310 rebuild the unpatched code and fail.
+      # The Release still uses tag v1.1.66; the built commit is recorded
+      # in the release notes by the release job.
       - uses: actions/checkout@v4
-        with:
-          ref: v${{ inputs.version }}
+
+      - name: Verify build tree carries the fork patches
+        shell: pwsh
+        run: |
+          git rev-parse HEAD; git log --oneline -1
+          if (-not (Test-Path platform_other.go)) { throw 'missing fork patch platform_other.go' }
+          if (-not (Select-String -Path internal/core/wintun_other.go -Pattern 'wintun_common.go' -Quiet)) { throw 'wintun_other.go patch missing' }
 
       - uses: actions/setup-go@v5
         with:
@@ -125,9 +136,16 @@ jobs:
       GOARCH: amd64
       CGO_ENABLED: "0"
     steps:
+      # Checkout the workflow's own commit (fork main), not the tag: see
+      # the windows job note. The tag tree lacks the fork patches.
       - uses: actions/checkout@v4
-        with:
-          ref: v${{ inputs.version }}
+
+      - name: Verify build tree carries the fork patches
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD; git log --oneline -1
+          test -f platform_other.go
+          grep -q 'wintun_common.go' internal/core/wintun_other.go
 
       - uses: actions/setup-go@v5
         with:
@@ -214,9 +232,11 @@ jobs:
     needs: [windows, macos]
     runs-on: ubuntu-latest
     steps:
+      # Checkout the workflow's own commit (fork main) for the release
+      # notes; the built commit SHA is recorded in the notes below. The
+      # Release itself is still created on the existing v1.1.66 tag.
       - uses: actions/checkout@v4
         with:
-          ref: v${{ inputs.version }}
           sparse-checkout: |
             release/release-notes-${{ inputs.version }}-*.md
           sparse-checkout-cone-mode: false
@@ -234,6 +254,10 @@ jobs:
           MAC="dist/macos-amd64/XEHN.${{ inputs.version }}-darwin-amd64.zip"
           test -s "$WIN"; test -s "$MAC"
           {
+            echo "## 构建来源"
+            echo ""
+            echo "本 Release 的两个包由 fork 的 main 构建，提交 $(git rev-parse HEAD)，即上游 v1.1.66 加 fork 补丁：platform_other.go（非 Windows 编译垫片）、wintun_other.go（去掉重复声明）、pack.ps1（PowerShell 7 兼容）。Release 标签 v${{ inputs.version }} 本身仍指向上游 v1.1.66 提交，源码压缩包为上游原码；两个二进制包的源码以本段提交为准。"
+            echo ""
             echo "## macOS (x86_64) 注意"
             echo ""
             echo "macOS 版只有命令行 / TUI，没有原生图形窗口：\`xehn gui\` / 无参数启动会报 \`native GUI is only available on Windows\`。可用子命令见 \`xehn --help\`（register / connect / status 等）。首次运行会自动下载对应平台的 mihomo 核心；本包已内置 mihomo v1.19.33（darwin-amd64）。"
